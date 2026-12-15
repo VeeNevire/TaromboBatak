@@ -4,6 +4,7 @@ use App\Models\FamilyTree;
 use App\Models\FamilyTreeNode;
 use App\Models\Person;
 use App\Models\User;
+use App\Services\FamilyTreeDescendantSyncService;
 use App\Services\TaromboTreeService;
 use Inertia\Testing\AssertableInertia as Assert;
 
@@ -134,4 +135,80 @@ test('cached summary rows refresh as soon as the tree data changes', function ()
     FamilyTreeNode::query()->where('person_id', $child->id)->delete();
 
     expect($name($service->cachedSummaryRowsForFamilyTree($tree->fresh()), $child))->toBeNull();
+});
+
+/**
+ * The summary cache key of a tree: equal values mean the cached rows are reused.
+ */
+function summaryFingerprintOf(FamilyTree $tree): string
+{
+    return (fn () => $this->summaryFingerprint($tree))->call(app(TaromboTreeService::class));
+}
+
+test('a descendant synced into the tree without model events shows at once', function () {
+    $owner = User::factory()->asAdmin()->create();
+    [$tree, , $child] = summaryTree($owner);
+    $this->actingAs($owner);
+    $service = app(TaromboTreeService::class);
+
+    expect($service->cachedSummaryRowsForFamilyTree($tree))->toHaveCount(2);
+
+    // The descendant sync inserts nodes with insertOrIgnore, which fires no event.
+    $grandchild = Person::factory()->create(['name' => 'Cucu Akar', 'gender' => 'L', 'father_id' => $child->id, 'birth_order' => 1]);
+    app(FamilyTreeDescendantSyncService::class)->syncTreesForPerson($grandchild);
+
+    expect(collect($service->cachedSummaryRowsForFamilyTree($tree->fresh()))->pluck('name'))
+        ->toContain('Cucu Akar');
+});
+
+test('a wife linked to a tree member shows at once', function () {
+    $owner = User::factory()->asAdmin()->create();
+    [$tree, $root] = summaryTree($owner);
+    $this->actingAs($owner);
+    $service = app(TaromboTreeService::class);
+    $spouses = fn () => collect(collect($service->cachedSummaryRowsForFamilyTree($tree))
+        ->firstWhere('id', (string) $root->id)['spouses'])->pluck('name')->all();
+
+    expect($spouses())->toBe([]);
+
+    $wife = Person::factory()->create(['name' => 'Boru Istri', 'gender' => 'P']);
+    $root->wives()->attach($wife->id, ['position' => 1]);
+
+    expect($spouses())->toBe(['Boru Istri']);
+
+    // The wife is not a node of the tree, yet renaming her still refreshes it.
+    $this->travel(1)->seconds();
+    Person::query()->whereKey($wife->id)->update(['name' => 'Boru Istri Baru']);
+
+    expect($spouses())->toBe(['Boru Istri Baru']);
+});
+
+test('a tree member bulk-updated by a contribution refreshes the tree', function () {
+    $owner = User::factory()->asAdmin()->create();
+    [$tree, , $child] = summaryTree($owner);
+    $before = summaryFingerprintOf($tree);
+
+    $this->travel(1)->seconds();
+    Person::query()->whereIn('id', [$child->id])->update(['pending_father' => true]);
+
+    expect(summaryFingerprintOf($tree))->not->toBe($before);
+});
+
+test('an edit outside the tree keeps its cached rows', function () {
+    $owner = User::factory()->asAdmin()->create();
+    [$tree] = summaryTree($owner);
+    [$otherTree, $otherRoot] = summaryTree($owner);
+    // Reuse a marga: a new marga row changes every tree's key on purpose.
+    $marga = ['marga_id' => $otherRoot->marga_id];
+    $outsider = Person::factory()->create(['name' => 'Orang Lain', ...$marga]);
+    $before = summaryFingerprintOf($tree);
+
+    $this->travel(1)->seconds();
+    Person::query()->whereKey($outsider->id)->update(['name' => 'Orang Lain Baru']);
+    $otherRoot->update(['name' => 'Akar Pohon Lain']);
+    $otherRoot->wives()->attach(Person::factory()->create(['gender' => 'P', ...$marga])->id, ['position' => 1]);
+    Person::factory()->create(['father_id' => $otherRoot->id, ...$marga]);
+    FamilyTreeNode::create(['family_tree_id' => $otherTree->id, 'person_id' => $outsider->id, 'chain' => '2']);
+
+    expect(summaryFingerprintOf($tree))->toBe($before);
 });

@@ -241,9 +241,16 @@ class TaromboTreeService
     }
 
     /**
-     * Row counts and latest updates of everything a summary row reads: the
-     * tree's own nodes and those of the trees it is based on, people, marga
-     * and the spouse pivot (which has no timestamps, so its ids are summed).
+     * Row counts and latest updates of everything a summary row of this tree
+     * reads: its nodes and those of the trees it is based on, the people on
+     * those nodes, their children, spouses and spouses' fathers, the children's
+     * mothers, the spouse pivot (no timestamps, so its ids are summed) and the
+     * marga table.
+     *
+     * It is scoped to the tree so an edit elsewhere leaves this cache warm,
+     * and it reads the tables rather than relying on model events because
+     * several writers (descendant sync, chain renumbering, bulk updates) go
+     * through insertOrIgnore, upsert or query updates that fire none.
      */
     private function summaryFingerprint(FamilyTree $familyTree): string
     {
@@ -254,14 +261,32 @@ class TaromboTreeService
             $treeId = FamilyTree::query()->whereKey($treeId)->value('based_on_id');
         }
 
-        $stats = 'count(*) as total, max(id) as last_id, max(updated_at) as last_update';
+        // Each branch joins from the tree's nodes so MySQL walks indexes
+        // instead of re-running an IN subquery for every people row.
+        $nodes = fn () => DB::table('family_tree_nodes as n')->whereIn('n.family_tree_id', $treeIds);
+        $relatedIds = $nodes()->select('n.person_id as id')
+            ->union($nodes()->join('people as c', 'c.father_id', '=', 'n.person_id')->select('c.id'))
+            ->union($nodes()->join('people as c', 'c.mother_id', '=', 'n.person_id')->select('c.id'))
+            ->union($nodes()->join('people as c', 'c.father_id', '=', 'n.person_id')->select('c.mother_id'))
+            ->union($nodes()->join('person_wife as w', 'w.husband_id', '=', 'n.person_id')->select('w.wife_id'))
+            ->union($nodes()->join('person_wife as w', 'w.wife_id', '=', 'n.person_id')->select('w.husband_id'))
+            ->union($nodes()->join('person_wife as w', 'w.husband_id', '=', 'n.person_id')
+                ->join('people as s', 's.id', '=', 'w.wife_id')->select('s.father_id'))
+            ->union($nodes()->join('person_wife as w', 'w.wife_id', '=', 'n.person_id')
+                ->join('people as s', 's.id', '=', 'w.husband_id')->select('s.father_id'));
+        $spouses = fn (string $treeSide) => $nodes()->join('person_wife as w', "w.{$treeSide}", '=', 'n.person_id')
+            ->selectRaw('count(*) as total, sum(w.husband_id) as husbands, sum(w.wife_id) as wives')->first();
 
         return md5((string) json_encode([
             $treeIds,
-            DB::table('family_tree_nodes')->whereIn('family_tree_id', $treeIds)->selectRaw($stats)->first(),
-            DB::table('people')->selectRaw($stats)->first(),
-            DB::table('margas')->selectRaw($stats)->first(),
-            DB::table('person_wife')->selectRaw('count(*) as total, sum(husband_id) as husbands, sum(wife_id) as wives')->first(),
+            $nodes()->selectRaw('count(*) as total, max(n.id) as last_id, max(n.updated_at) as last_update')->first(),
+            DB::table('people')
+                ->joinSub($relatedIds, 'related', 'related.id', '=', 'people.id')
+                ->selectRaw('count(*) as total, sum(people.id) as ids, max(people.updated_at) as last_update')
+                ->first(),
+            $spouses('husband_id'),
+            $spouses('wife_id'),
+            DB::table('margas')->selectRaw('count(*) as total, max(id) as last_id, max(updated_at) as last_update')->first(),
         ]));
     }
 
