@@ -33,13 +33,14 @@ Prinsip yang dipegang project:
 
 - **Controller tipis.** Logika domain berada di `app/Services`, bukan di
   controller.
-- **Validasi di FormRequest.** 55 form request di `app/Http/Requests`.
+- **Validasi di FormRequest.** 70 form request di `app/Http/Requests`.
 - **Otorisasi di Policy.** 9 policy di `app/Policies`. Role dicek di middleware
   (pintu masuk area), authorization per-objek dicek di policy.
 - **Broadcast lewat event.** 4 event di `app/Events` dipancarkan ke Reverb
   (kecuali `TelegramMessageReceived` yang `ShouldBroadcastNow`).
-- **Pekerjaan berat lewat queue.** 3 job di `app/Jobs`, queue driver
-  `database`.
+- **Pekerjaan berat lewat queue.** 6 job di `app/Jobs`, dijalankan Laravel
+  Horizon di atas Redis (`QUEUE_CONNECTION=redis`, konfigurasi di
+  `config/horizon.php`).
 
 ---
 
@@ -59,7 +60,7 @@ view di project.
 untuk data global: user yang terautentikasi, flash message, data navigasi, dan
 pengaturan yang dipakai seluruh halaman.
 
-Kossil broadcast dilakukan lewat Laravel Echo yang dikonfigurasi di
+Koneksi broadcast dilakukan lewat Laravel Echo yang dikonfigurasi di
 `resources/js/app.tsx`:
 
 ```ts
@@ -71,30 +72,34 @@ Halaman yang subscribing: `pages/contacts/index.tsx`, `pages/groups/show.tsx`,
 
 ---
 
-## Peta Controller (55 file)
+## Peta Controller (65 file)
 
 | Domain | Controller | Ringkasan |
 | --- | --- | --- |
 | **Public shell** | `DashboardController`, `NewsFeedController`, `StatusController`, `BudayaController`, `KomunitasController`, `TentangController` | Landing, feed, halaman statis. `HomeController` adalah kode mati (tidak dirujuk route). |
-| **Silsilah** | `PersonController`, `TaromboController`, `SharedFamilyTreePersonController` | CRUD person, preview publik, silsilah per orang, pohon tarombo, versi alternatif. |
-| **Family tree** | `FamilyTreeShareController`, `FamilyTreeAppendRequestController`, `FamilyTreeDeletionController`, `FamilyTreeActivityController` | Berbagi pohon, pengajuan append, penghapusan, log aktivitas. |
-| **Marga** | `MargaController`, `MargaBranchEntryController`, `MargaSiblingOrderController`, `MargaChatController` | CRUD marga, cabang marga, urutan saudara, chat marga. |
+| **Silsilah** | `PersonController`, `PersonMargaController`, `TaromboController`, `SharedFamilyTreePersonController` | CRUD person, ganti marga person, preview publik, silsilah per orang, pohon tarombo, versi alternatif. |
+| **Family tree** | `FamilyTreeShareController`, `FamilyTreeAppendRequestController`, `FamilyTreeDeletionController`, `FamilyTreeActivityController`, `FamilyTreeSiblingOrderController` | Berbagi pohon, pengajuan append, penghapusan, log aktivitas, urutan saudara per pohon. |
+| **Marga** | `MargaController`, `MargaBranchEntryController`, `MargaSiblingOrderController`, `MargaChatController`, `MargaDocumentController` | CRUD marga, cabang marga, urutan saudara, chat marga, dokumen marga. |
+| **Tanya Tarombo (AI)** | `TaromboAiController`, `TaromboAiLessonController` | Tanya-jawab AI per marga (percakapan) dan materi/lesson yang dipakai AI. |
 | **Konten** | `StoryController`, `EventController`, `FeedPostController`, `FeedPostLikeController`, `FeedCommentController`, `FeedItemEngagementController` | Cerita, kegiatan, news feed, like/komentar (termasuk polimorfik untuk story/event). |
 | **Kontribusi** | `ContributionController`, `IdentityRequestController` | Pengajuan & review kontribusi data, identitas, akses marga. |
 | **Messaging** | `ContactController`, `MessageController`, `MessageAttachmentController`, `MessageLogController`, `ContactRequestController` | Chat personal, lampiran, log pesan, permintaan kontak. |
 | **Grup** | `ChatGroupController`, `ChatGroupMemberController`, `GroupMessageController`, `TelegramGroupLinkController`, `TelegramAnnouncementController` | Grup, anggota, pesan, tautan & pengumuman Telegram. |
 | **Telegram** | `TelegramMessagesController` | Lihat, sinkron, balas, tandai dibaca pesan. |
-| **Tarombo gambar** | `TaromboFrameController`, `TaromboSnapshotController`, `TaromboCompileDraftController` | Template frame, kompilasi & unduh gambar pohon, draft. |
+| **Tarombo gambar** | `TaromboFrameController`, `TaromboSnapshotController`, `TaromboCompileDraftController`, `TaromboQrController` | Template frame, kompilasi & unduh gambar pohon, draft, tampilan publik gambar lewat QR token. |
+| **Pembayaran** | `QrisPaymentController` | Pembayaran QRIS: tampilkan kode, unggah & review bukti bayar. |
+| **Notifikasi** | `PushSubscriptionController` | Daftar/hapus langganan web push. |
 | **Berita marga** | `MargaNewsController`, `MargaNewsTopicController`, `MargaNewsSourceController`, `MargaNewsAutomationController` | Review berita, topik, sumber, pengaturan otomatisasi. |
 | **Admin** | `AccountController`, `SubAdminController`, `TreeActivityLogController`, `TrafficMonitorController` | Manajemen akun/sub-admin, review log pohon, monitor traffic. |
 | **Auth** | `Auth\GoogleAuthController` | Login Google OAuth + melengkapi profil. |
 | **Settings** | `Settings\ProfileController`, `Settings\SecurityController`, `Settings\TelegramConnectionController`, `Settings\TelegramMtprotoController` | Profil, keamanan, koneksi Telegram (bot link & MTProto). |
 | **API** | `Api\MargaNewsAgentController` | Endpoint untuk agen berita Hermes (task & ingest). |
 | **Region** | `IndonesiaRegionController` | Ambil daftar kabupaten/kota dan desa/kelurahan. |
+| **SEO** | `SitemapController` | `sitemap.xml`. |
 
 ---
 
-## Peta Service (32 file)
+## Peta Service (38 file)
 
 ### Domain silsilah & pohon
 
@@ -112,6 +117,11 @@ Halaman yang subscribing: `pages/contacts/index.tsx`, `pages/groups/show.tsx`,
 | `DuplicateChildGuard` | Cegah anak duplikat. |
 | `TreeProtectionService` | Lindungi struktur pohon dari perubahan merusak. |
 | `MargaIdentityPersonService` | Kelola person identitas (tokoh) marga. |
+| `ContributorPersonScope` | Tentukan person yang masuk lingkup pohon marga seorang kontributor (marga yang dikelola, person identitas, dan seluruh keturunan patrilinealnya). |
+| `FamilyTreeFamilyNameService` | Simpan nama keluarga di akar cabang; keturunan mewarisinya. |
+| `FamilyTreeDeletionService` | Aturan penghapusan pohon (cek keterhubungan dengan akun lain). |
+| `SharedFamilyTreeAppendService` | Tambah anggota ke pohon yang dibagikan. |
+| `SiblingOrderSyncService` | Salin urutan saudara global ke pohon asli (bukan versi alternatif) lalu hitung ulang chain. |
 
 ### Tarombo (visualisasi)
 
@@ -120,6 +130,7 @@ Halaman yang subscribing: `pages/contacts/index.tsx`, `pages/groups/show.tsx`,
 | `TaromboTreeService` | Build payload pohon + batas depth/node. |
 | `TaromboStatisticsService` | Statistik generasi & hitungan (dengan cycle detection). |
 | `TaromboFrameUpscaler` | Upscale gambar frame via OpenAI (`gpt-image`). |
+| `TaromboQrComposer` | Susun QR code ke gambar tarombo. |
 
 ### Feed & berita
 
@@ -149,10 +160,13 @@ Halaman yang subscribing: `pages/contacts/index.tsx`, `pages/groups/show.tsx`,
 | `FamilyTreeActivityLogger` | Log aktivitas pohon. |
 | `TreeActivityLogger` | Log aktivitas pohon besar. |
 | `FormSubmissionGuard` | Idempotency claim via tabel `form_submissions`. |
+| `FamilyTreeActivityHistory` | Query riwayat aktivitas pohon yang boleh dilihat user. |
+| `SeoService` | Metadata SEO/share untuk HTML awal tiap halaman Inertia; selain halaman di allowlist disajikan `noindex`. |
+| `WebPushSender` | Kirim web push (VAPID) ke `push_subscriptions`. |
 
 ---
 
-## Model (48 file)
+## Model (56 file)
 
 Semua model memakai atribut `#[Fillable([...])]` (Laravel 13), bukan properti
 `$fillable`. Harap perhatikan saat menulis tooling yang melakukan introspeksi
@@ -222,7 +236,7 @@ juga bisa di-like/dikomentar).
 
 ---
 
-## Middleware (8 file)
+## Middleware (10 file)
 
 | Middleware | Alias | Fungsi |
 | --- | --- | --- |
@@ -232,18 +246,25 @@ juga bisa di-like/dikomentar).
 | `EnsureUserIsActive` | — | Logout akun non-aktif. |
 | `HandleAppearance` | — | Tema gelap/terang dari cookie. |
 | `HandleInertiaRequests` | — | Share data global ke Inertia. |
-| `LogSubAdminActivity` | — | Audit aksi sub-admin. |
+| `LogAccountActivity` | — | Audit aksi akun (termasuk sub-admin). |
+| `TrackAccountAccess` | — | Catat akses/aktivitas terakhir akun (`last_active_at`). |
+| `NoIndex` | `noindex` | Respons non-HTML (gambar, unduhan, JSON) tidak diindeks mesin pencari. |
 | `AuthenticateMargaNewsAgent` | — | Auth API Hermes (Bearer token). |
 
 ---
 
 ## Job, Event, Notification
 
-**Job (3):**
+**Job (6, dijalankan Horizon):**
 
 - `ProcessTelegramUpdate` — proses update Telegram (unique, backoff).
 - `SendGroupMessageToTelegram` — kirim pesan grup ke Telegram.
 - `SendTelegramAnnouncementRecipient` — fan-out pengumuman per penerima.
+- `SendChatPushNotification` — kirim web push untuk pesan chat.
+- `RecomputeFamilyLineage` — hitung ulang chain & lineage keluarga
+  (`ShouldBeUniqueUntilProcessing`).
+- `SyncFamilyTreeDescendants` — sinkron keturunan pohon dengan `people`
+  (`ShouldBeUniqueUntilProcessing`).
 
 **Event (4, broadcast via Reverb):**
 
@@ -255,7 +276,11 @@ juga bisa di-like/dikomentar).
 `FamilyTreeAppendSubmitted`, `FamilyTreeDeletionSubmitted`,
 `MargaAccessRequested`.
 
-Tidak ada directory `app/Listeners`.
+**Listener (1):** `DetachPushSubscriptionOnLogout` — lepas push subscription
+perangkat saat event `Logout`.
+
+**Scheduler (`routes/console.php`, tiap menit):** otomatisasi berita Hermes
+(`MargaNewsAutomationRunner::runIfDue`), `news:push`, dan `feed:push`.
 
 ---
 
@@ -288,7 +313,7 @@ settings/layout.tsx
 
 | Direktori | Isi |
 | --- | --- |
-| `pages/` (64) | Halaman Inertia, dikelompokkan per domain. |
+| `pages/` (72) | Halaman Inertia, dikelompokkan per domain. |
 | `components/ui/` (27) | Wrapper shadcn/Radix (button, dialog, select, sidebar, tab, dll). |
 | `components/landing/` (14) | Komponen landing + `landing/diagram/` (node & edge React Flow). |
 | `components/people/` (8) | Kartu node, pohon keturunan, dialog ringkasan person, dsb. |
@@ -341,4 +366,5 @@ Belum ada i18n. Semua copy hard-coded dalam Bahasa Indonesia, diformat dengan
 - **Publikasi person hanya staff**; `is_public` default private.
 - **Rantai `chain` harus sinkron dengan `father_id` + `birth_order`.** Setelah
   reparenting, jalankan `php artisan people:recompute-chain` bila perlu.
-- **Tidak ada listener**; event langsung broadcast atau didispatch ke job.
+- **Event broadcast langsung ke Reverb**; pekerjaan berat didispatch ke job
+  (Horizon). Satu-satunya listener menangani `Logout` untuk web push.

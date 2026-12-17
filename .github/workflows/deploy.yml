@@ -92,6 +92,6 @@ jobs:
             sudo systemctl reload nginx
 
             echo "Restart Reverb & queue worker"
-            sudo supervisorctl restart tarombo-reverb
-            sudo supervisorctl status tarombo-reverb
+            sudo supervisorctl restart tarombobatak-reverb
+            sudo supervisorctl status tarombobatak-reverb
             php artisan queue:restart
