@@ -12,6 +12,7 @@ use App\Models\Marga;
 use App\Models\Person;
 use App\Models\User;
 use App\Services\FamilyTreeFamilyNameService;
+use App\Services\FamilyTreeViewerAccess;
 use App\Services\TaromboStatisticsService;
 use App\Services\TaromboTreeService;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -138,9 +139,11 @@ class TaromboController extends Controller
             'Versi silsilah ini tidak tersedia di Silsilah Milik Akun.',
         );
 
-        $people = collect($this->withContactState(
-            app(TaromboTreeService::class)->rowsForFamilyTree($familyTree),
-            $user,
+        // Light rows: the profile dialog loads a person's full row from this
+        // version through familyTreePerson().
+        $people = collect($this->withDetailTree(
+            app(TaromboTreeService::class)->cachedSummaryRowsForFamilyTree($familyTree),
+            $familyTree->id,
         ));
 
         return response()->json([
@@ -155,17 +158,24 @@ class TaromboController extends Controller
     public function familyTreePerson(Request $request, FamilyTree $familyTree, Person $person): JsonResponse
     {
         $user = $request->user();
+        $access = app(FamilyTreeViewerAccess::class);
+        $isAccountTree = $this->accountFamilyTreesQuery($user)->whereKey($familyTree->id)->exists();
 
         abort_unless(
-            $this->accountFamilyTreesQuery($user)->whereKey($familyTree->id)->exists(),
+            $isAccountTree || $access->canView($user, $familyTree),
             403,
             'Silsilah ini tidak tersedia di Silsilah Milik Akun.',
         );
 
-        $row = $this->withContactState(
-            app(TaromboTreeService::class)->rowsForFamilyTree($familyTree, personId: $person->id),
-            $user,
-        )[0] ?? null;
+        $rows = app(TaromboTreeService::class)->rowsForFamilyTree($familyTree, personId: $person->id);
+
+        // Viewers who reach the tree through marga access see only the people
+        // the tree page shows them.
+        if (! $isAccountTree) {
+            $rows = $access->visibleRows($user, $rows);
+        }
+
+        $row = $this->withContactState($rows, $user)[0] ?? null;
 
         abort_if($row === null, 404);
 
@@ -476,6 +486,17 @@ class TaromboController extends Controller
             ->pluck('person_id')
             ->map(fn (int|string $id): string => (string) $id)
             ->all();
+    }
+
+    /**
+     * Tell the profile dialog which tree to load a light row's detail from.
+     *
+     * @param  array<int, array<string, mixed>>  $rows
+     * @return array<int, array<string, mixed>>
+     */
+    private function withDetailTree(array $rows, int $treeId): array
+    {
+        return array_map(fn (array $row): array => [...$row, 'detailTreeId' => $treeId], $rows);
     }
 
     /**

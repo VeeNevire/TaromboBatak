@@ -945,3 +945,24 @@ test('a version edit honors the selected marga of a newly added child', function
 
     expect($child->marga_id)->toBe($otherMarga->id);
 });
+
+test('the structure editor lists every node in chain order with its placement', function () {
+    $owner = User::factory()->asAdmin()->create();
+    $root = Person::factory()->create(['name' => 'Akar', 'gender' => 'L']);
+    $second = Person::factory()->create(['name' => 'Anak Kedua', 'gender' => 'P', 'father_id' => $root->id]);
+    $first = Person::factory()->create(['name' => 'Anak Pertama', 'gender' => 'L', 'father_id' => $root->id]);
+    $tree = FamilyTree::create(['user_id' => $owner->id, 'root_person_id' => $root->id, 'name' => 'Pohon Editor']);
+    $rootNode = FamilyTreeNode::create(['family_tree_id' => $tree->id, 'person_id' => $root->id, 'chain' => '1']);
+    $secondNode = FamilyTreeNode::create(['family_tree_id' => $tree->id, 'person_id' => $second->id, 'father_node_id' => $rootNode->id, 'birth_order' => 2, 'chain' => '1-2']);
+    $firstNode = FamilyTreeNode::create(['family_tree_id' => $tree->id, 'person_id' => $first->id, 'father_node_id' => $rootNode->id, 'birth_order' => 1, 'chain' => '1-1']);
+
+    $this->actingAs($owner)
+        ->get(route('family-trees.edit', $tree))
+        ->assertOk()
+        ->assertInertia(fn (Assert $page) => $page
+            ->where('entries', [
+                ['id' => $rootNode->id, 'personId' => $root->id, 'name' => 'Akar', 'gender' => 'L', 'fatherNodeId' => null, 'birthOrder' => null, 'chain' => '1'],
+                ['id' => $firstNode->id, 'personId' => $first->id, 'name' => 'Anak Pertama', 'gender' => 'L', 'fatherNodeId' => $rootNode->id, 'birthOrder' => 1, 'chain' => '1-1'],
+                ['id' => $secondNode->id, 'personId' => $second->id, 'name' => 'Anak Kedua', 'gender' => 'P', 'fatherNodeId' => $rootNode->id, 'birthOrder' => 2, 'chain' => '1-2'],
+            ]));
+});

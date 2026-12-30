@@ -153,8 +153,9 @@ let clearsDetailsOnNavigate = false;
  */
 function usePersonDetail(
     person: TaromboPerson | null,
-    familyTreeId?: number | null,
+    dialogTreeId?: number | null,
 ): { person: TaromboPerson | null; loading: boolean } {
+    const familyTreeId = person?.detailTreeId ?? dialogTreeId;
     const key =
         person?.summary && familyTreeId != null
             ? `${familyTreeId}:${person.id}`
