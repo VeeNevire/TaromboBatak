@@ -6,6 +6,7 @@ use App\Models\Person;
 use App\Models\User;
 use App\Services\FamilyTreeActivityLogger;
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\DB;
 use Inertia\Testing\AssertableInertia as Assert;
 
 function historicalActivity(User $actor, string $time, ?User $owner = null): FamilyTreeActivity
@@ -159,3 +160,48 @@ test('older activity logs without a stored father name fall back to the member i
             ->where('activities.0.member_name', 'Anak Lama')
             ->where('activities.0.father_name', 'Raja Lama'));
 });
+
+test('history pages keep the order and totals of the merged account and tree log', function (string $order, ?string $search) {
+    $staff = User::factory()->asAdmin()->create(['created_at' => '2026-01-01 08:00:00']);
+    $members = collect(range(1, 4))->map(fn (int $i) => User::factory()->create([
+        'name' => "Anggota $i",
+        // Two accounts share a timestamp with tree entries to exercise ties.
+        'created_at' => $i <= 2 ? '2026-01-03 10:00:00' : "2026-01-0{$i} 09:00:00",
+    ]));
+    foreach (range(1, 60) as $i) {
+        historicalActivity($members[$i % 4], sprintf('2026-01-%02d 10:00:00', 1 + intdiv($i, 4)), $staff);
+    }
+
+    // The union query this service used before, as the reference order.
+    $reference = function (int $page) use ($order, $search) {
+        $tree = FamilyTreeActivity::query()->select(['id', 'actor_id', 'created_at'])->selectRaw('? as source', ['tree'])
+            ->when($search, fn ($q) => $q->where(fn ($m) => $m->where('description', 'like', "%$search%")
+                ->orWhereIn('actor_id', User::query()->select('id')->where('name', 'like', "%$search%"))));
+        $accounts = User::query()->select(['id'])->selectRaw('id as actor_id, created_at, ? as source', ['account'])
+            ->when($search, fn ($q) => $q->where(fn ($m) => $m->whereRaw('? like ?', ['Akun dibuat.', "%$search%"])
+                ->orWhere('name', 'like', "%$search%")));
+        $direction = $order === 'oldest' ? 'asc' : 'desc';
+
+        return DB::query()->fromSub($tree->toBase()->unionAll($accounts->toBase()), 'history')
+            ->orderBy('created_at', $direction)->orderBy('source')->orderBy('id', $direction)
+            ->paginate(25, ['*'], 'page', $page);
+    };
+
+    foreach ([1, 2, 3] as $page) {
+        $expected = $reference($page);
+
+        $this->actingAs($staff)
+            ->get(route('family-tree-activities.index', array_filter(['order' => $order, 'search' => $search, 'page' => $page])))
+            ->assertOk()
+            ->assertInertia(fn (Assert $inertia) => $inertia
+                ->where('pagination.total', $expected->total())
+                ->where('pagination.last_page', $expected->lastPage())
+                ->where('activities', fn ($activities) => collect($activities)->pluck('id')->all()
+                    === collect($expected->items())->map(fn ($row) => $row->source.'-'.$row->id)->all()));
+    }
+})->with([
+    'newest' => ['newest', null],
+    'oldest' => ['oldest', null],
+    'search by actor' => ['newest', 'Anggota 2'],
+    'search by account text' => ['oldest', 'Akun dibuat'],
+]);

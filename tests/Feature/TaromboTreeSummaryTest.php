@@ -2,6 +2,8 @@
 
 use App\Models\FamilyTree;
 use App\Models\FamilyTreeNode;
+use App\Models\Marga;
+use App\Models\MargaAccessRequest;
 use App\Models\Person;
 use App\Models\User;
 use App\Services\FamilyTreeDescendantSyncService;
@@ -211,4 +213,81 @@ test('an edit outside the tree keeps its cached rows', function () {
     FamilyTreeNode::create(['family_tree_id' => $otherTree->id, 'person_id' => $outsider->id, 'chain' => '2']);
 
     expect(summaryFingerprintOf($tree))->toBe($before);
+});
+
+test('the family tree page draws light rows that load their detail from the tree', function () {
+    $owner = User::factory()->asAdmin()->create();
+    [$tree, $root] = summaryTree($owner);
+
+    $this->actingAs($owner)
+        ->get(route('family-trees.show', $tree))
+        ->assertOk()
+        ->assertInertia(fn (Assert $page) => $page
+            ->component('people/silsilah')
+            ->has('people', 2)
+            ->where('people', fn ($people) => collect($people)->every(
+                fn (array $row) => $row['summary'] === true
+                    && $row['detailTreeId'] === $tree->id
+                    && ! array_key_exists('bio', $row),
+            )));
+
+    $this->actingAs($owner)
+        ->getJson(route('tarombo.family-trees.people.show', [$tree, $root]))
+        ->assertOk()
+        ->assertJsonPath('person.bio', 'Riwayat akar');
+});
+
+test('a marga viewer sees only their margas in the tree and in its profiles', function () {
+    $owner = User::factory()->asAdmin()->create();
+    $shown = Marga::factory()->create();
+    $hidden = Marga::factory()->create();
+    $root = Person::factory()->create(['name' => 'Akar', 'gender' => 'L', 'marga_id' => $shown->id]);
+    $son = Person::factory()->create(['name' => 'Anak Lain Marga', 'gender' => 'L', 'father_id' => $root->id, 'marga_id' => $hidden->id]);
+    $grandson = Person::factory()->create(['name' => 'Cucu', 'gender' => 'L', 'father_id' => $son->id, 'marga_id' => $shown->id]);
+    $tree = FamilyTree::create(['user_id' => $owner->id, 'root_person_id' => $root->id, 'name' => 'Pohon Admin']);
+    $rootNode = FamilyTreeNode::create(['family_tree_id' => $tree->id, 'person_id' => $root->id, 'chain' => '1']);
+    $sonNode = FamilyTreeNode::create(['family_tree_id' => $tree->id, 'person_id' => $son->id, 'father_node_id' => $rootNode->id, 'birth_order' => 1, 'chain' => '1-1']);
+    FamilyTreeNode::create(['family_tree_id' => $tree->id, 'person_id' => $grandson->id, 'father_node_id' => $sonNode->id, 'birth_order' => 1, 'chain' => '1-1-1']);
+
+    $viewer = User::factory()->withMarga(Marga::factory()->create()->id)->create();
+    MargaAccessRequest::create(['requester_id' => $viewer->id, 'marga_id' => $shown->id, 'status' => MargaAccessRequest::STATUS_APPROVED]);
+
+    $this->actingAs($viewer)
+        ->get(route('family-trees.show', $tree))
+        ->assertOk()
+        ->assertInertia(fn (Assert $page) => $page
+            ->where('people', function ($people) use ($root, $grandson) {
+                $rows = collect($people)->keyBy('id');
+
+                // The hidden father leaves his son as a root, as before.
+                return $rows->keys()->map(fn ($id) => (int) $id)->sort()->values()->all() === collect([$root->id, $grandson->id])->sort()->values()->all()
+                    && $rows[$grandson->id]['parentId'] === null;
+            }));
+
+    $this->actingAs($viewer)
+        ->getJson(route('tarombo.family-trees.people.show', [$tree, $grandson]))
+        ->assertOk()
+        ->assertJsonPath('person.name', 'Cucu');
+
+    $this->actingAs($viewer)
+        ->getJson(route('tarombo.family-trees.people.show', [$tree, $son]))
+        ->assertNotFound();
+
+    $this->actingAs(User::factory()->withMarga($hidden->id)->create())
+        ->getJson(route('tarombo.family-trees.people.show', [$tree, $root]))
+        ->assertForbidden();
+});
+
+test('an alternative version loads as light rows that know their own tree', function () {
+    $owner = User::factory()->asAdmin()->create();
+    [$source, $root] = summaryTree($owner);
+    $alternative = FamilyTree::create(['user_id' => $owner->id, 'root_person_id' => $root->id, 'based_on_id' => $source->id, 'name' => 'Versi Lain']);
+
+    $this->actingAs($owner)
+        ->getJson(route('tarombo.alternative-trees.show', $alternative))
+        ->assertOk()
+        ->assertJsonCount(2, 'people')
+        ->assertJsonPath('people.0.summary', true)
+        ->assertJsonPath('people.0.detailTreeId', $alternative->id)
+        ->assertJsonMissingPath('people.0.bio');
 });

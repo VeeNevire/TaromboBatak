@@ -9,11 +9,16 @@ use App\Models\User;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Pagination\Paginator;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\DB;
+use stdClass;
 
 class FamilyTreeActivityHistory
 {
+    private const ACCOUNT_CREATED_ACTION = 'account_created';
+
+    private const ACCOUNT_CREATED_DESCRIPTION = 'Akun dibuat.';
+
     /** @return Builder<FamilyTreeActivity> */
     private function visibleActivities(User $user): Builder
     {
@@ -44,39 +49,80 @@ class FamilyTreeActivityHistory
      */
     public function paginate(User $user, array $filters): LengthAwarePaginator
     {
-        $treeLogs = $this->visibleActivities($user)
-            ->select(['id', 'actor_id', 'family_tree_id', 'tree_name', 'member_name', 'father_name', 'action', 'description', 'created_at'])
-            ->selectRaw('? as source', ['tree']);
-        $accounts = User::query()
-            ->when(! $user->isStaff(), fn ($query) => $query->whereKey($user->id));
-        $accounts->select(['id'])->selectRaw('id as actor_id, NULL as family_tree_id, NULL as tree_name, NULL as member_name, NULL as father_name, ? as action, ? as description, created_at, ? as source', [
-            'account_created', 'Akun dibuat.', 'account',
-        ]);
-
-        $query = DB::query()->fromSub($treeLogs->toBase()->unionAll($accounts->toBase()), 'history')
-            ->when(! empty($filters['account_id']), fn ($query) => $query->where('actor_id', $filters['account_id']));
-
         $search = trim($filters['search'] ?? '');
-        if ($search !== '') {
-            $pattern = '%'.$search.'%';
-            $query->where(fn ($matches) => $matches
+        $pattern = '%'.$search.'%';
+        $date = ! empty($filters['date'])
+            ? CarbonImmutable::createFromFormat('!Y-m-d', $filters['date'], 'Asia/Jakarta')
+            : null;
+        $actorsNamed = fn () => User::query()->select('id')->where('name', 'like', $pattern);
+
+        // Each source is filtered, counted and ordered on its own table so the
+        // database can use its indexes. Wrapping a union in a subquery copied
+        // every activity into a temporary table twice per page (count, sort).
+        $treeLogs = $this->visibleActivities($user)
+            ->when(! empty($filters['account_id']), fn ($query) => $query->where('actor_id', $filters['account_id']))
+            ->when($search !== '', fn ($query) => $query->where(fn ($matches) => $matches
                 ->where('tree_name', 'like', $pattern)
                 ->orWhere('member_name', 'like', $pattern)
                 ->orWhere('father_name', 'like', $pattern)
                 ->orWhere('description', 'like', $pattern)
                 ->orWhere('action', 'like', $pattern)
-                ->orWhereIn('actor_id', User::query()->select('id')->where('name', 'like', $pattern)));
-        }
+                ->orWhereIn('actor_id', $actorsNamed())));
+        $accounts = User::query()
+            ->when(! $user->isStaff(), fn ($query) => $query->whereKey($user->id))
+            ->when(! empty($filters['account_id']), fn ($query) => $query->whereKey($filters['account_id']))
+            ->when($search !== '', fn ($query) => $query->where(fn ($matches) => $matches
+                ->whereRaw('? like ?', [self::ACCOUNT_CREATED_DESCRIPTION, $pattern])
+                ->orWhereRaw('? like ?', [self::ACCOUNT_CREATED_ACTION, $pattern])
+                ->orWhereIn('id', $actorsNamed())));
 
-        if (! empty($filters['date'])) {
-            $start = CarbonImmutable::createFromFormat('!Y-m-d', $filters['date'], 'Asia/Jakarta');
-            $query->where('created_at', '>=', $start->utc())
-                ->where('created_at', '<', $start->addDay()->utc());
+        if ($date !== null) {
+            foreach ([$treeLogs, $accounts] as $query) {
+                $query->where('created_at', '>=', $date->utc())
+                    ->where('created_at', '<', $date->addDay()->utc());
+            }
         }
 
         $direction = ($filters['order'] ?? 'newest') === 'oldest' ? 'asc' : 'desc';
-        $page = $query->orderBy('created_at', $direction)->orderBy('source')->orderBy('id', $direction)
-            ->paginate(25)->withQueryString();
+        $perPage = 25;
+        $currentPage = Paginator::resolveCurrentPage();
+        // Enough rows of each source to fill this page after merging them.
+        $take = $currentPage * $perPage;
+        $total = (clone $treeLogs)->count() + (clone $accounts)->count();
+
+        $entries = $treeLogs
+            ->orderBy('created_at', $direction)->orderBy('id', $direction)->limit($take)
+            ->toBase()
+            ->get(['id', 'actor_id', 'family_tree_id', 'tree_name', 'member_name', 'father_name', 'action', 'description', 'created_at'])
+            ->map(fn (stdClass $row) => (object) [...(array) $row, 'source' => 'tree'])
+            ->concat($accounts
+                ->orderBy('created_at', $direction)->orderBy('id', $direction)->limit($take)
+                ->toBase()
+                ->get(['id', 'created_at'])
+                ->map(fn (stdClass $row) => (object) [
+                    'id' => $row->id,
+                    'actor_id' => $row->id,
+                    'family_tree_id' => null,
+                    'tree_name' => null,
+                    'member_name' => null,
+                    'father_name' => null,
+                    'action' => self::ACCOUNT_CREATED_ACTION,
+                    'description' => self::ACCOUNT_CREATED_DESCRIPTION,
+                    'created_at' => $row->created_at,
+                    'source' => 'account',
+                ]))
+            // Same order as before: time, then source, then id.
+            ->sort(function (stdClass $a, stdClass $b) use ($direction): int {
+                $byTime = strcmp((string) $a->created_at, (string) $b->created_at) * ($direction === 'asc' ? 1 : -1);
+
+                return $byTime ?: (strcmp($a->source, $b->source) ?: ($a->id <=> $b->id) * ($direction === 'asc' ? 1 : -1));
+            })
+            ->slice(($currentPage - 1) * $perPage, $perPage)
+            ->values();
+
+        $page = (new LengthAwarePaginator($entries, $total, $perPage, $currentPage, [
+            'path' => Paginator::resolveCurrentPath(),
+        ]))->withQueryString();
         $rows = collect($page->items());
         $actors = User::query()->whereIn('id', $rows->pluck('actor_id')->filter())->pluck('name', 'id');
         $legacyFathers = $this->legacyFatherNames($rows);
@@ -101,7 +147,7 @@ class FamilyTreeActivityHistory
      * Recover the father from the member with that name in the same tree,
      * skipping names that are ambiguous inside the tree.
      *
-     * @param  Collection<int, object>  $rows
+     * @param  Collection<int, stdClass>  $rows
      * @return Collection<string, string>
      */
     private function legacyFatherNames(Collection $rows): Collection

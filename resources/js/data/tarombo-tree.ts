@@ -42,6 +42,8 @@ export type TaromboPersonRow = {
     claimedAccounts?: ClaimedAccount[];
     /** A light account-tree row; the profile dialog loads the full row. */
     summary?: boolean;
+    /** The tree the full row is loaded from, when not the dialog's own tree. */
+    detailTreeId?: number;
     isClaimed?: boolean;
     hasChildren?: boolean;
 };
@@ -106,6 +108,8 @@ export type TaromboPerson = {
     claimedAccounts?: ClaimedAccount[];
     /** A light account-tree row; the profile dialog loads the full row. */
     summary?: boolean;
+    /** The tree the full row is loaded from, when not the dialog's own tree. */
+    detailTreeId?: number;
     isClaimed?: boolean;
     hasChildren?: boolean;
 };

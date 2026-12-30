@@ -20,13 +20,13 @@ use App\Models\User;
 use App\Notifications\FatherMatchSubmitted;
 use App\Policies\PersonPolicy;
 use App\Services\ChainNumberingService;
-use App\Services\ContributorPersonScope;
 use App\Services\FamilyEntryService;
 use App\Services\FamilyTreeActivityLogger;
 use App\Services\FamilyTreeDescendantSyncService;
 use App\Services\FamilyTreeFamilyNameService;
 use App\Services\FamilyTreeStructureService;
 use App\Services\FamilyTreeVersionService;
+use App\Services\FamilyTreeViewerAccess;
 use App\Services\FormSubmissionGuard;
 use App\Services\TaromboTreeService;
 use App\Services\TreeActivityLogger;
@@ -126,7 +126,10 @@ class PersonController extends Controller
                         ->orWhereHas('marga', fn ($margaQuery) => $margaQuery->where('name', 'like', "%{$search}%"))
                         ->when($chain !== null, fn ($chainQuery) => $chainQuery
                             ->orWhere(fn ($own) => $own->where('chain', $chain)->orWhere('chain', 'like', "{$chain}-%"))
-                            ->orWhereHas('familyTreeNodes', fn ($nodes) => $nodes
+                            // One indexed lookup of matching nodes, not an exists
+                            // subquery over the node table for every person.
+                            ->orWhereIn('people.id', FamilyTreeNode::query()
+                                ->select('person_id')
                                 ->where(fn ($node) => $node->where('chain', $chain)->orWhere('chain', 'like', "{$chain}-%"))));
                 });
             })
@@ -768,30 +771,16 @@ class PersonController extends Controller
         $user = $request->user();
         $canEdit = $user->isStaff() || $familyTree->user_id === $user->id;
 
-        abort_unless(
-            $user->can('view', $familyTree) || $this->approvedFamilyTreeMatchesUserMarga($familyTree, $user),
-            403,
-            'Anda tidak memiliki akses ke silsilah ini.',
-        );
+        $access = app(FamilyTreeViewerAccess::class);
+        abort_unless($access->canView($user, $familyTree), 403, 'Anda tidak memiliki akses ke silsilah ini.');
 
+        // A tree holds thousands of people: draw it from the cached light rows
+        // and let the profile dialog load one person's full row on demand.
         $service = app(TaromboTreeService::class);
-        $visibleMargaIds = $user->isStaff() || $user->isContributor()
-            ? null
-            : $user->accessibleMargaIds()->merge($user->approvedMargaAccessIds())->unique()->values();
-        $rows = $service->rowsForFamilyTree(
-            $familyTree,
-            $visibleMargaIds,
+        $rows = array_map(
+            fn (array $row) => $row + ['detailTreeId' => $familyTree->id],
+            $access->visibleRows($user, $service->cachedSummaryRowsForFamilyTree($familyTree)),
         );
-
-        // Contributors see the people in their marga trees, including a managed
-        // marga's identity person and descendants that carry the parent marga.
-        if ($user->isContributor()) {
-            $managedIds = array_flip(app(ContributorPersonScope::class)->managedIds(
-                $user,
-                Person::query()->whereIn('id', collect($rows)->pluck('id'))->get(['id', 'father_id', 'marga_id']),
-            ));
-            $rows = array_values(array_filter($rows, fn (array $row) => isset($managedIds[(int) $row['id']])));
-        }
         $displayRootId = $service->highestAncestorId($rows, $familyTree->root_person_id);
         $rootRow = collect($rows)->firstWhere('id', $displayRootId)
             ?? collect($rows)->firstWhere('parentId', null)
@@ -816,42 +805,6 @@ class PersonController extends Controller
                 'birthOrder' => $rootRow['birthOrder'],
             ],
         ]);
-    }
-
-    protected function approvedFamilyTreeMatchesUserMarga(FamilyTree $familyTree, User $user): bool
-    {
-        $accessibleMargaIds = $user->isContributor()
-            ? $user->accessibleMargaIds()
-            : $user->approvedMargaAccessIds();
-
-        if ($accessibleMargaIds->isNotEmpty()
-            && $familyTree->user()->whereIn('role', ['admin', 'subadmin'])->exists()
-            && $familyTree->nodes()
-                ->whereHas('person', fn ($query) => $query->whereIn('marga_id', $accessibleMargaIds))
-                ->exists()) {
-            return true;
-        }
-
-        $margaId = $familyTree->rootPerson()->value('marga_id');
-
-        return $margaId !== null
-            && ($user->isStaff() || $user->isContributor() || $user->approvedMargaAccessIds()->contains($margaId))
-            && $familyTree->contributionRequests()
-                ->where('status', ContributionRequest::STATUS_APPROVED)
-                ->when(
-                    ! $user->isStaff() && ! $user->isContributor(),
-                    fn ($query) => $query->whereHas('matchedFather', fn ($father) => $father
-                        ->whereIn('marga_id', $user->approvedMargaAccessIds())),
-                )
-                ->when(
-                    $user->isContributor(),
-                    fn ($query) => $query->whereHas('matchedFather', fn ($father) => $father
-                        ->where('marga_id', $user->marga_id)),
-                )
-                ->exists()
-            && $familyTree->nodes()
-                ->whereHas('person', fn ($query) => $query->where('marga_id', $margaId))
-                ->exists();
     }
 
     /**
@@ -927,11 +880,14 @@ class PersonController extends Controller
     {
         $this->authorizeFamilyTree($request, $familyTree);
 
-        $nodes = $familyTree->nodes()
-            ->with('person:id,name,gender')
-            ->orderBy('chain')
-            ->orderBy('id')
-            ->get();
+        // Plain rows: the editor lists every node of the tree (thousands), and
+        // hydrating a node and a person model for each took seconds.
+        $nodes = DB::table('family_tree_nodes as nodes')
+            ->join('people', 'people.id', '=', 'nodes.person_id')
+            ->where('nodes.family_tree_id', $familyTree->id)
+            ->orderBy('nodes.chain')
+            ->orderBy('nodes.id')
+            ->get(['nodes.id', 'nodes.person_id', 'people.name', 'people.gender', 'nodes.father_node_id', 'nodes.birth_order', 'nodes.chain']);
 
         $rootName = $familyTree->rootPerson()->value('name') ?? 'Silsilah';
 
@@ -941,13 +897,13 @@ class PersonController extends Controller
                 'name' => $familyTree->name ?? $rootName,
                 'sourceName' => $familyTree->source_name,
             ],
-            'entries' => $nodes->map(fn ($node) => [
-                'id' => $node->id,
-                'personId' => $node->person_id,
-                'name' => $node->person->name,
-                'gender' => $node->person->gender,
-                'fatherNodeId' => $node->father_node_id,
-                'birthOrder' => $node->birth_order,
+            'entries' => $nodes->map(fn (object $node) => [
+                'id' => (int) $node->id,
+                'personId' => (int) $node->person_id,
+                'name' => $node->name,
+                'gender' => $node->gender,
+                'fatherNodeId' => $node->father_node_id !== null ? (int) $node->father_node_id : null,
+                'birthOrder' => $node->birth_order !== null ? (int) $node->birth_order : null,
                 'chain' => $node->chain,
             ])->all(),
         ]);
@@ -2050,7 +2006,7 @@ class PersonController extends Controller
      *
      * @return array<int, array<string, mixed>>
      */
-    protected function familyTrees(User $user, ?Person $focus = null): array
+    protected function familyTrees(User $user, ?Person $focus = null, bool $withMembers = true): array
     {
         $trees = FamilyTree::query()
             ->when(! $user->isAdmin(), fn ($query) => $query->where(fn ($access) => $access
@@ -2097,7 +2053,7 @@ class PersonController extends Controller
                 ->merge($focus->lineage()->pluck('id'))->merge($identityIds)->merge($identityChildIds)
                 ->push($focus->id)->filter()->unique()->values()->all();
         }
-        $summaries = $this->familyTreeSummaries($trees, $memberFilter);
+        $summaries = $this->familyTreeSummaries($trees, $memberFilter, $withMembers);
 
         return $trees
             ->map(fn (FamilyTree $tree): array => $this->familyTreeHistoryEntry($tree, $user, $summaries[$tree->id]))
@@ -2237,7 +2193,9 @@ class PersonController extends Controller
         $user = $request->user();
 
         return Inertia::render('family-trees/index', [
-            'familyTrees' => $this->familyTrees($user),
+            // The directory lists trees by name; it never reads their members,
+            // and collecting them meant reading every node of every tree.
+            'familyTrees' => $this->familyTrees($user, withMembers: false),
             ...$this->familyTreeSharingPayload($user),
         ]);
     }
@@ -2280,10 +2238,13 @@ class PersonController extends Controller
      * root. Plain node rows are read once for all trees instead of hydrating
      * every node and person of every tree.
      *
+     * Without members only the root names are resolved, from the root nodes
+     * upward, and member_person_ids holds just each tree's root.
+     *
      * @param  Collection<int, FamilyTree>  $trees  with rootPerson loaded
      * @return array<int, array{member_person_ids: array<int, int>, root_name: string|null}>
      */
-    protected function familyTreeSummaries(Collection $trees, ?array $memberFilter = null): array
+    protected function familyTreeSummaries(Collection $trees, ?array $memberFilter = null, bool $withMembers = true): array
     {
         $roots = $trees->pluck('root_person_id', 'id');
         $memberIds = [];
@@ -2294,17 +2255,23 @@ class PersonController extends Controller
         // A member filter bounds each tree's rows, so batch by tree there: paging
         // by node id re-scanned every tree per page and took a minute for a
         // person found in hundreds of trees.
-        $nodes = $memberFilter === null
-            ? FamilyTreeNode::query()->whereIn('family_tree_id', $trees->modelKeys())
-                ->toBase()->select($columns)->lazyById(2000)
-            : collect(array_chunk($trees->modelKeys(), 25))->lazy()->flatMap(
+        $nodes = match (true) {
+            ! $withMembers => FamilyTreeNode::query()->whereIn('family_tree_id', $trees->modelKeys())
+                ->whereIn('person_id', $roots->filter()->unique()->values())
+                ->orderBy('id')->toBase()->get($columns),
+            $memberFilter === null => FamilyTreeNode::query()->whereIn('family_tree_id', $trees->modelKeys())
+                ->toBase()->select($columns)->lazyById(2000),
+            default => collect(array_chunk($trees->modelKeys(), 25))->lazy()->flatMap(
                 fn (array $treeIds) => FamilyTreeNode::query()->whereIn('family_tree_id', $treeIds)
                     ->whereIn('person_id', $memberFilter)
                     ->orderBy('id')->toBase()->get($columns),
-            );
+            ),
+        };
 
         foreach ($nodes as $node) {
-            $memberIds[$node->family_tree_id][] = (int) $node->person_id;
+            if ($withMembers) {
+                $memberIds[$node->family_tree_id][] = (int) $node->person_id;
+            }
             if ((int) $roots->get($node->family_tree_id) === (int) $node->person_id) {
                 $currentNodes[$node->family_tree_id] ??= $node;
             }
