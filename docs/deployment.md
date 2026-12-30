@@ -66,7 +66,7 @@ perintah generate membaca daftar route dari cache. Jalankan
 
 ```bash
 cd /var/www/tarombobatak
-git clone https://github.com/VeeNevire/TaromboBatak.git .
+git clone https://github.com/investaweb1/TaromboBatak.git .
 cp .env.example .env
 php artisan key:generate
 ```

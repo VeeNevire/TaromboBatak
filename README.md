@@ -54,7 +54,7 @@ berbasis Laravel Reverb dan integrasi Telegram (Bot API + MTProto).
 ## Instalasi
 
 ```bash
-git clone https://github.com/VeeNevire/TaromboBatak.git
+git clone https://github.com/investaweb1/TaromboBatak.git
 cd TaromboBatak
 
 composer run setup
