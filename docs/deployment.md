@@ -50,7 +50,7 @@ Langkah di VPS (`appleboy/ssh-action`):
 10. Cache ulang: `config:cache`, `route:cache`, `view:cache`
 11. Permission: `chmod -R 777 storage bootstrap/cache`, `chown -R www-data:www-data storage bootstrap/cache`
 12. Restart `php8.3-fpm`, reload `nginx`
-13. Restart Supervisor Reverb + `php artisan queue:restart`
+13. Restart Supervisor `tarombo-reverb` + `php artisan horizon:terminate` (Supervisor menyalakan Horizon lagi)
 
 ### Urutan yang penting
 
@@ -140,7 +140,8 @@ File contoh berisi tiga program:
 | `tarombobatak-queue` | `php artisan queue:work database --sleep=3 --tries=3 --timeout=600 --max-time=3600` | 2 |
 | `tarombobatak-reverb` | `php artisan reverb:start` | 1 |
 
-> Program Reverb bernama `tarombobatak-reverb` (bukan `tarombo-reverb`).
+> Di VPS produksi program Reverb bernama `tarombo-reverb` dan queue dijalankan
+> `tarombo-horizon`; `deploy.yml` memakai nama itu, bukan nama di file contoh.
 > Sesuaikan perintah `supervisorctl` di `deploy.yml` bila Anda mengganti nama.
 
 **Wajib menyesuaikan** di file Supervisor:
